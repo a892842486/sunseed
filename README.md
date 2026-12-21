@@ -25,7 +25,5 @@ Sunseed 是一款使用 TypeScript 開發的 Chrome 影片下載擴充功能。
 4. 開啟右上角的「開發人員模式」。
 5. 點選「載入未封裝項目」，選擇解壓縮後的資料夾。
 6. 安裝完成後，即可透過 Chrome 工具列使用 Sunseed。
-<img width="960" height="1036" alt="sunseed-guide" src="https://github.com/user-attachments/assets/6e6d139b-1820-4b62-9a47-590767351cb5" />
-
-
+<img width="480" alt="sunseed-guide" src="https://github.com/user-attachments/assets/6e6d139b-1820-4b62-9a47-590767351cb5" />
 
