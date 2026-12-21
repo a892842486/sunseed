@@ -1,0 +1,17 @@
+{
+  "name": "video-downloader",
+  "version": "0.8.2",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc && esbuild src/offscreen.ts --bundle --format=esm --outfile=dist/offscreen.js && node -e \"require('fs').cpSync('public','dist',{recursive:true})\""
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.3.10",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.1.2"
+  },
+  "dependencies": {
+    "mediabunny": "^1.66.5"
+  }
+}

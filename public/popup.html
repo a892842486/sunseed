@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <style>
+    :root { color-scheme: light dark; }
+    body { width: 300px; margin: 0; padding: 16px; font: 14px system-ui, sans-serif; }
+    button { width: 100%; padding: 10px; font: inherit; cursor: pointer; }
+    button:disabled { cursor: default; }
+    p { margin: 10px 0 0; }
+    img, video { width: 100%; aspect-ratio: 16 / 9; object-fit: contain; background: #000; }
+    [hidden] { display: none; }
+    .cancel { width: auto; padding: 0 6px; }
+    select { width: 100%; margin: 0 0 8px; font: inherit; }
+    ul { padding-left: 16px; overflow-wrap: anywhere; }
+    h1 { margin: 8px 0 4px; font-size: 14px; overflow-wrap: anywhere; }
+    #meta { margin: 0 0 10px; opacity: .7; }
+    #history { margin-top: 14px; border-top: 1px solid color-mix(in srgb, currentColor 15%, transparent); }
+    header { display: flex; justify-content: space-between; align-items: center; padding: 8px 0 4px; }
+    #clear { width: auto; padding: 2px 6px; border: 0; background: none; color: inherit; font-size: 12px; opacity: .7; }
+    #clear:hover:enabled { opacity: 1; text-decoration: underline; }
+    #clear:disabled { opacity: .3; }
+    #jobs { list-style: none; margin: 0; padding: 0; }
+    .job { display: flex; align-items: center; gap: 8px; padding: 6px 0; }
+    .info { flex: 1; min-width: 0; }
+    .name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .state { font-size: 12px; opacity: .65; overflow-wrap: anywhere; }
+    .job .cancel { flex: none; display: grid; place-items: center; width: 24px; height: 24px; padding: 0;
+      border: 0; border-radius: 50%; background: transparent; color: inherit; opacity: .55; transition: background .15s, opacity .15s; }
+    .job .cancel:hover, .job .cancel:focus-visible { opacity: 1; color: #d93025; background: color-mix(in srgb, #d93025 14%, transparent); }
+    .cancel svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
+  </style>
+</head>
+<body>
+  <img id="thumb" alt="影片畫面" hidden>
+  <video id="preview" controls muted hidden></video>
+  <h1 id="title"></h1>
+  <p id="meta"></p>
+  <select id="videos" aria-label="選擇影片" hidden></select>
+  <select id="quality" aria-label="選擇畫質" hidden></select>
+  <button id="download" disabled>下載</button>
+  <p id="status" role="status">偵測中…</p>
+  <section id="history" hidden>
+    <header><span>下載紀錄</span><button id="clear">清空紀錄</button></header>
+    <ul id="jobs"></ul>
+  </section>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>
