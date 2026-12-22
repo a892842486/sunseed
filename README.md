@@ -19,7 +19,7 @@ Sunseed 是一款使用 TypeScript 開發的 Chrome 影片下載擴充功能。
 
 ## 使用方式
 
-1. 到 [GitHub Releases](https://github.com/a892842486/sunseed/releases/latest) 下載最新版的 Sunseed ZIP 檔案。
+1. 到 [GitHub Releases](https://github.com/a892842486/sunseed/releases/latest) 下載最新版的 Sunseed ZIP 檔案。或直接 [按這裡](https://github.com/a892842486/sunseed/releases/download/v0.10.0/Sunseed-v0.10.0.zip) 開始下載 (來源相同)
 2. 將 ZIP 解壓縮至電腦資料夾。
 3. 開啟 Chrome 擴充功能管理頁面（`chrome://extensions/`）。
 4. 開啟右上角的「開發人員模式」。
