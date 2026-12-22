@@ -1,5 +1,5 @@
 // DASH：一份 XML 清單（.mpd），影像和聲音通常是分開的兩組片段。
-import { fetchAll, get } from "./hls.js";
+import { get, sizeOfTracks, type Prepare } from "./hls.js";
 
 const kids = (el: Element, name: string) => [...el.children].filter((c) => c.localName === name);
 const attr = (el: Element | undefined, name: string) => el?.getAttribute(name) ?? "";
@@ -112,11 +112,11 @@ async function parse(url: string) {
 
 export async function findDash(urls: string[]) {
   const results = await Promise.allSettled(urls.map(async (url) => {
-    const { duration, error, video, protection, protectionSchemes } = await parse(url);
-    const choices: { label: string; url: string }[] = [];
+    const { duration, error, video, audio, protection, protectionSchemes } = await parse(url);
+    const choices: { label: string; url: string; bandwidth?: number }[] = [];
     for (const v of video) {
       const label = v.height ? `${v.height}p` : `${Math.round(v.bandwidth / 1000)}kbps`;
-      if (!choices.some((c) => c.label === label)) choices.push({ label, url: `${url.split("#")[0]}#rep=${encodeURIComponent(v.id)}` });
+      if (!choices.some((c) => c.label === label)) choices.push({ label, url: `${url.split("#")[0]}#rep=${encodeURIComponent(v.id)}`, bandwidth: v.bandwidth + (audio?.bandwidth ?? 0) });
     }
     return {
       url,
@@ -128,27 +128,23 @@ export async function findDash(urls: string[]) {
       protectionSchemes,
     };
   }));
-  return results.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+  const failed = urls.filter((_, i) => results[i].status === "rejected");
+  return Object.assign(results.flatMap((r) => (r.status === "fulfilled" ? [r.value] : [])), { failed });
 }
 
-export async function downloadDash(
-  url: string,
-  onProgress: (percent: number) => void,
-  prepare?: (urls: string[]) => Promise<unknown>,
-  signal?: AbortSignal,
-): Promise<Blob[]> {
+// 把網址裡指定的畫質展開成 [影像] 或 [影像, 聲音] 的片段網址
+async function dashTracks(url: string): Promise<string[][]> {
   const [manifest, wanted = ""] = url.split("#rep=");
   const { error, video, audio, segments } = await parse(manifest);
   if (error) throw new Error(error);
   const chosen = video.find((v) => v.id === decodeURIComponent(wanted)) ?? video[0];
-  const tracks = [chosen, ...(audio ? [audio] : [])].map(segments);
-  await prepare?.(tracks.flat());
-  const total = tracks.flat().length;
-  let done = 0;
-  const blobs: Blob[] = [];
-  for (const list of tracks) {
-    blobs.push(new Blob(await fetchAll(list, (n) => onProgress(Math.round(((done + n) / total) * 100)), signal)));
-    done += list.length;
-  }
-  return blobs; // [影像] 或 [影像, 聲音]
+  return [chosen, ...(audio ? [audio] : [])].map(segments);
+}
+
+export const sizeDash = async (url: string, prepare: Prepare) => sizeOfTracks(await dashTracks(url), prepare);
+
+export async function openDash(url: string, prepare: Prepare) {
+  const tracks = await dashTracks(url);
+  await prepare(tracks.flat());
+  return { tracks: tracks.map((list) => list.map((u) => ({ url: u }))), ext: "mp4" };
 }

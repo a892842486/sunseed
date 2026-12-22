@@ -1,5 +1,5 @@
-import { findDash } from "./dash.js";
-import { findHls } from "./hls.js";
+import { findDash, sizeDash } from "./dash.js";
+import { findHls, remoteSize, sizeHls } from "./hls.js";
 import { useHeaders, type Headers } from "./referer.js";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -12,17 +12,42 @@ const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
 const data = await chrome.storage.session.get([`file:${tab?.id}`, `hls:${tab?.id}`, `ref:${tab?.id}`, `info:${tab?.id}`]);
 const files = (data[`file:${tab?.id}`] ?? []) as { url: string; ext: string; at: number }[];
 const hls = (data[`hls:${tab?.id}`] ?? []) as { url: string; at: number }[];
-const headers = data[`ref:${tab?.id}`] as Headers | undefined;
+const refs = (data[`ref:${tab?.id}`] ?? {}) as Record<string, Headers>;
+// 找出某個網址該帶的 Referer：優先用同網域的紀錄，沒有就用最近一筆
+const hdr = (url: string): Headers | undefined => refs[new URL(url).hostname] ?? Object.values(refs).at(-1);
+// 逐一設定各網址自己的標頭（最後設定的那組同時是通用規則）
+async function applyHeaders(urls: string[]): Promise<void> {
+  for (const u of urls) {
+    const h = hdr(u);
+    if (h) await useHeaders(h, [u]);
+  }
+}
 const info = data[`info:${tab?.id}`] as { thumb: string; height: number; duration: number } | undefined;
 
-// 用網頁標題當檔名，移除檔名不允許的字元
-const name =
-  (tab?.title ?? "")
+// 整理檔名：移除檔名不允許的字元
+const clean = (text: string) =>
+  text
     .replace(/\.(mp4|webm)\b.*$/i, "")
     .replace(/[\\/:*?"<>|~\p{Cc}\p{Cf}]/gu, " ")
     .replace(/\s+/g, " ")
+    .trim()
     .slice(0, 80)
-    .replace(/^[. ]+|[. ]+$/g, "") || "video";
+    .replace(/^[. ]+|[. ]+$/g, "");
+
+// 網頁標題常帶有網站名稱（例如「片名 | 某某網」），把含網站名稱的段落去掉
+function titleToName(title: string, host: string): string {
+  const site = host.replace(/^www\./, "").split(".").slice(-2, -1)[0]?.toLowerCase() ?? "";
+  const parts = title.split(/\s+[|｜–—-]\s+/);
+  const kept = site.length >= 4 ? parts.filter((p) => !p.toLowerCase().replace(/\s/g, "").includes(site)) : parts;
+  return clean((kept.length ? kept : parts).join(" - "));
+}
+const host = new URL(tab?.url ?? "about:blank").hostname;
+const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "");
+const name = titleToName(tab?.title ?? "", host) || `${host || "video"}-${stamp}`;
+const fileInput = $<HTMLInputElement>("filename");
+
+const fmt = (bytes: number) =>
+  bytes >= 2 ** 30 ? `${(bytes / 2 ** 30).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 2 ** 20))} MB`;
 
 type Candidate = {
   url: string;
@@ -32,17 +57,18 @@ type Candidate = {
   duration: number;
   quality: string;
   error: string;
-  choices: { label: string; url: string }[];
+  choices: { label: string; url: string; bandwidth?: number }[];
   protection?: string | string[];
   encryptionMethods?: string[];
   keyFormats?: string[];
   protectionSchemes?: string[];
 };
 let list: Candidate[] = [];
+let note = ""; // 附加提醒：有影片清單讀取失敗
 
 // 只讀影片檔的開頭資訊，取得長度與解析度
 function probe(file: { url: string; ext: string; at: number }): Promise<Candidate> {
-  return new Promise((resolve) => {
+  return new Promise<Candidate>((resolve) => {
     const video = document.createElement("video");
     const done = () => {
       clearTimeout(timer);
@@ -104,9 +130,51 @@ async function fallbackImage(c: Candidate): Promise<void> {
     img.onerror = null;
     img.src = await screenshot();
   };
-  if (same && info.thumb.startsWith("http")) await useHeaders(headers, [info.thumb]);
+  if (same && info.thumb.startsWith("http")) await useHeaders(hdr(info.thumb), [info.thumb]);
   img.src = same && info.thumb ? info.thumb : await screenshot();
   img.hidden = false;
+}
+
+// 已算過的大小，跟著分頁保存，重開 popup 不必重新詢問
+const sizeKey = `size:${tab?.id}`;
+const sizes = ((await chrome.storage.session.get(sizeKey))[sizeKey] ?? {}) as Record<string, number>;
+
+// 只看得到 Chrome 所在硬碟的空間（暫存檔放這裡），看不到下載資料夾，所以只提醒、不阻擋
+const { quota = Infinity, usage = 0 } = await navigator.storage.estimate();
+const free = quota - usage;
+const measuring: Record<string, Promise<number | undefined>> = {}; // 避免重複詢問
+
+async function measure(c: Candidate, url: string): Promise<number | undefined> {
+  if (!c.isHls) return remoteSize(url);
+  const headers = hdr(c.url);
+  const prepare = async (urls: string[]) => headers && useHeaders(headers, urls);
+  return (c.ext === "mpd" ? sizeDash : sizeHls)(url, prepare).catch(() => undefined);
+}
+
+// 顯示預估大小：用實際檔案或片段的大小推算，問不到才用清單標示的流量
+async function renderSize(): Promise<void> {
+  const c = list[videos.selectedIndex];
+  const box = $("size");
+  box.hidden = true;
+  if (!c || c.error) return;
+  const url = c.choices.length ? quality.value : c.url;
+  if (!sizes[url]) {
+    box.textContent = "預估大小計算中…";
+    box.hidden = false;
+    const measured = await (measuring[url] ??= measure(c, url));
+    if (measured) {
+      sizes[url] = measured;
+      void chrome.storage.session.set({ [sizeKey]: sizes });
+    }
+    // 等待期間使用者可能已改選其他影片或畫質
+    const now = list[videos.selectedIndex];
+    if (!now || url !== (now.choices.length ? quality.value : now.url)) return;
+  }
+  const bandwidth = c.choices.find((q) => q.url === url)?.bandwidth;
+  const size = sizes[url] ?? ((bandwidth ?? 0) * c.duration) / 8;
+  box.textContent = `預估大小約 ${fmt(size)}`;
+  if (c.isHls && free < size * 2) box.textContent += `\n⚠ Chrome 所在硬碟剩約 ${fmt(free)}，可能不夠（下載時暫時需要約兩倍空間）`;
+  box.hidden = !size;
 }
 
 function show(): void {
@@ -115,7 +183,7 @@ function show(): void {
   quality.replaceChildren(...c.choices.map((q) => new Option(q.label, q.url)));
   quality.hidden = !c.choices.length;
   quality.disabled = c.choices.length < 2;
-  $("title").textContent = name;
+  if (!fileInput.value) fileInput.value = name;
   const q = c.quality || (playing(c) ? `${info!.height}p` : "畫質未知");
   $("meta").textContent = [q, time(c.duration), c.ext === "mpd" ? "DASH" : c.isHls ? "HLS" : c.ext.toUpperCase()].join(" · ");
   const preview = $<HTMLVideoElement>("preview");
@@ -130,11 +198,12 @@ function show(): void {
     };
     preview.src = `${c.choices[0]?.url ?? c.url}#t=6`; // 從第 6 秒顯示
   }
-  status.textContent = c.error ? `無法下載：${c.error}` : "偵測到影片";
+  void renderSize();
+  status.textContent = (c.error ? `無法下載：${c.error}` : "偵測到影片") + note;
   button.disabled = !!c.error;
 }
 
-type JobView = { name: string; text: string; active: boolean };
+type JobView = { name: string; text: string; active: boolean; downloadId?: number };
 const clearButton = $<HTMLButtonElement>("clear");
 clearButton.onclick = () => void chrome.runtime.sendMessage({ type: "clear" });
 
@@ -145,6 +214,16 @@ function el(tag: string, className: string, text = ""): HTMLElement {
   return node;
 }
 
+let refresh: ReturnType<typeof setTimeout> | undefined;
+
+// 交給 Chrome 之後的進度：popup 開著時每秒查一次
+async function chromeProgress(id: number): Promise<string> {
+  clearTimeout(refresh);
+  refresh = setTimeout(() => void showJobs(), 1000);
+  const [d] = await chrome.downloads.search({ id });
+  return d?.totalBytes > 0 ? ` ${Math.floor((d.bytesReceived / d.totalBytes) * 100)}%` : "";
+}
+
 async function showJobs(): Promise<void> {
   const jobs = ((await chrome.storage.session.get("jobs")).jobs ?? {}) as Record<string, JobView>;
   const entries = Object.entries(jobs);
@@ -152,20 +231,40 @@ async function showJobs(): Promise<void> {
   clearButton.disabled = entries.every(([, j]) => j.active);
   // 下載中的一定顯示，再加最近幾筆
   const shown = entries.filter(([, j], i) => j.active || i >= entries.length - 5);
-  $("jobs").replaceChildren(
-    ...shown.map(([id, j]) => {
-      const li = el("li", "job");
+  const rows = await Promise.all(
+    shown.map(async ([id, j]) => {
+      const finished = !j.active && j.downloadId !== undefined && j.text === "下載完成";
+      // 檔案被移動或刪除時，仿照 Chrome：名稱畫刪除線並說明
+      const missing = finished && (await chrome.downloads.search({ id: j.downloadId })).at(0)?.exists !== true;
+      const percent = j.active && j.downloadId ? await chromeProgress(j.downloadId) : "";
+      const li = el("li", missing ? "job gone" : "job");
       const info = el("div", "info");
-      info.append(el("div", "name", j.name), el("div", "state", j.text));
+      info.append(el("div", "name", j.name), el("div", "state", missing ? "檔案已移動或已刪除" : j.text + percent));
+      li.append(info);
+      if (finished && !missing) {
+        const folder = el("button", "folder") as HTMLButtonElement;
+        folder.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5v8a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1v-6a1 1 0 0 0-1-1H8L6.5 3.5h-4a1 1 0 0 0-1 1z"/></svg>';
+        folder.title = "在資料夾顯示";
+        folder.setAttribute("aria-label", folder.title);
+        folder.onclick = () => {
+          try {
+            chrome.downloads.show(j.downloadId!);
+          } catch {
+            void showJobs(); // 檔案剛好不在了，重新整理畫面
+          }
+        };
+        li.append(folder);
+      }
       const cancel = el("button", "cancel") as HTMLButtonElement;
       cancel.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>';
       cancel.title = j.active ? "取消下載" : "移除紀錄";
       cancel.setAttribute("aria-label", cancel.title);
       cancel.onclick = () => void chrome.runtime.sendMessage({ type: "cancel", id });
-      li.append(info, cancel);
+      li.append(cancel);
       return li;
     }),
   );
+  $("jobs").replaceChildren(...rows);
 }
 chrome.storage.session.onChanged.addListener((changes) => {
   if (changes.jobs) void showJobs();
@@ -173,19 +272,32 @@ chrome.storage.session.onChanged.addListener((changes) => {
 void showJobs();
 
 videos.addEventListener("change", show);
+quality.addEventListener("change", () => void renderSize());
 button.addEventListener("click", () => {
   const c = list[videos.selectedIndex];
   if (!c) return;
   const url = c.choices.length ? quality.value : c.url;
-  void chrome.runtime.sendMessage({ type: "start", task: { url, ext: c.ext, isHls: c.isHls, name, headers } });
+  void chrome.runtime.sendMessage({ type: "start", task: { url, ext: c.ext, isHls: c.isHls, name: clean(fileInput.value) || name, headers: hdr(c.url) } });
   button.disabled = true;
   setTimeout(() => (button.disabled = false), 1500); // 避免連點
 });
 
 {
-  await useHeaders(headers, [...hls, ...files].map((x) => x.url));
+  await applyHeaders([...files, ...hls].map((x) => x.url)); // 影片檔（常是廣告）先設定，串流清單最後設定
   const manifests = hls.map((h) => h.url);
   const [found, dash, probed] = await Promise.all([findHls(manifests), findDash(manifests), Promise.all(files.map(probe))]);
+  // HLS 和 DASH 兩種解析都失敗的清單，代表網站拒絕讀取，這時畫面上的影片可能不是正片
+  const unreadable = found.failed.filter((u) => dash.failed.includes(u));
+  if (unreadable.length) note = `\n⚠ 另有 ${unreadable.length} 個影片清單無法讀取（網站可能拒絕存取），下方的影片可能不是你要的。`;
+  // 除錯資訊：列出偵測到的所有來源（只顯示網域和檔名，不含網址參數）
+  const short = (u: string) => { const x = new URL(u); return `${x.hostname}/…${x.pathname.slice(-30)}`; };
+  $("debug").textContent = [
+    `分頁網址：${new URL(tab?.url ?? "about:blank").hostname}`,
+    `偵測到 ${hls.length} 個串流清單、${files.length} 個影片檔；網頁回報的播放長度：${info ? Math.round(info.duration) + " 秒" : "無"}`,
+    ...[...found.map((f) => ({ ...f, ext: "HLS" })), ...dash.map((f) => ({ ...f, ext: "DASH" })), ...probed.map((f) => ({ ...f, ext: f.ext.toUpperCase() }))]
+      .map((c) => `${c.ext}｜${Math.round(c.duration)} 秒｜${c.quality || "?"}｜${c.error || "可用"}｜${short(c.url)}`),
+    ...unreadable.map((u) => `無法讀取｜${short(u)}`),
+  ].join("\n");
   const at = new Map(hls.map((h) => [h.url, h.at]));
   const all: Candidate[] = [...found.map((f) => ({ ...f, ext: "m3u8", isHls: true, at: at.get(f.url)! })), ...dash.map((f) => ({ ...f, ext: "mpd", isHls: true, at: at.get(f.url)! })), ...probed];
   // 排序：正在播放的 > 較長的；同為正在播放時取最新
@@ -208,7 +320,7 @@ button.addEventListener("click", () => {
   const scanned: string[] = await chrome.tabs.sendMessage(tab!.id!, { type: "scan" }).catch(() => []) ?? [];
   const extra = scanned.filter((u) => !known.has(u));
   if (extra.length && list.length) {
-    await useHeaders(headers, extra);
+    await applyHeaders(extra);
     const isList = (u: string) => new URL(u).pathname.endsWith(".m3u8");
     const [moreHls, moreFiles] = await Promise.all([
       findHls(extra.filter(isList)),

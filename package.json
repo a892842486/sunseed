@@ -1,10 +1,10 @@
 {
   "name": "video-downloader",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "tsc && esbuild src/offscreen.ts --bundle --format=esm --outfile=dist/offscreen.js && node -e \"require('fs').cpSync('public','dist',{recursive:true})\""
+    "build": "tsc && esbuild src/offscreen.ts --bundle --format=esm --minify --outfile=dist/offscreen.js && node -e \"require('fs').cpSync('public','dist',{recursive:true})\""
   },
   "devDependencies": {
     "@types/chrome": "^0.3.10",

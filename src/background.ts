@@ -11,12 +11,19 @@ function remember<T extends { url: string }>(key: string, item: T): void {
     // 重新請求過的移到最後面，代表最新
     const rest = old.filter((o) => o.url !== item.url);
     await chrome.storage.session.set({ [key]: [...rest, { ...item, at: Date.now() }].slice(-30) });
+    // 在工具列圖示上標示「這個分頁偵測到影片」
+    const tabId = Number(key.split(":")[1]);
+    await chrome.action.setBadgeBackgroundColor({ tabId, color: "#3478f6" });
+    await chrome.action.setBadgeText({ tabId, text: "●" });
   });
 }
 const saveFile = (tabId: number, url: string, ext: string) => remember(`file:${tabId}`, { url, ext });
 const saveHls = (tabId: number, url: string) => remember(`hls:${tabId}`, { url });
 function clear(tabId: number): void {
-  enqueue(() => chrome.storage.session.remove(["file", "hls", "ref", "info"].map((k) => `${k}:${tabId}`)));
+  enqueue(async () => {
+    await chrome.storage.session.remove(["file", "hls", "ref", "info", "size"].map((k) => `${k}:${tabId}`));
+    await chrome.action.setBadgeText({ tabId, text: "" }).catch(() => { }); // 分頁已關閉時會失敗，忽略
+  });
 }
 const extOf = (url: string) => new URL(url).pathname.match(/\.(mp4|m4v|webm|m3u8|mpd)$/i)?.[1].toLowerCase();
 
@@ -27,7 +34,13 @@ chrome.webRequest.onSendHeaders.addListener(
     const headers: Headers = { referer: find("referer"), origin: find("origin") };
     const ext = extOf(details.url);
     if (details.tabId >= 0 && (ext || details.type === "media")) {
-      enqueue(() => chrome.storage.session.set({ [`ref:${details.tabId}`]: headers }));
+      // 依「請求的網域」分開記錄：廣告網域的 Referer 不能套用到影片網域
+      const host = new URL(details.url).hostname;
+      const key = `ref:${details.tabId}`;
+      enqueue(async () => {
+        const map = ((await chrome.storage.session.get(key))[key] ?? {}) as Record<string, Headers>;
+        await chrome.storage.session.set({ [key]: { ...map, [host]: headers } });
+      });
     }
     return undefined;
   },
@@ -65,24 +78,64 @@ type Task = { url: string; ext: string; isHls: boolean; name: string; headers?: 
 type Job = Task & { text: string; active: boolean; downloadId?: number; blobUrl?: string };
 
 const readJobs = async () => ((await chrome.storage.session.get("jobs")).jobs ?? {}) as Record<string, Job>;
+// 還有片段在下載或轉檔時，不讓電腦自動睡眠（螢幕仍可關閉）；交給 Chrome 存檔後由 Chrome 自己處理
+let awake: boolean | undefined;
+async function writeJobs(jobs: Record<string, Job>): Promise<void> {
+  await chrome.storage.session.set({ jobs });
+  const busy = Object.values(jobs).some((j) => j.active && j.isHls && !j.downloadId);
+  if (busy === awake) return;
+  awake = busy;
+  if (busy) chrome.power.requestKeepAwake("system");
+  else chrome.power.releaseKeepAwake();
+}
 // 已取消（被刪掉）的工作不會因為遲到的訊息又冒出來
 function update(id: string, patch: Partial<Job>, create = false) {
   return enqueue(async () => {
     const jobs = await readJobs();
     if (!jobs[id] && !create) return;
     jobs[id] = { ...jobs[id], ...patch };
-    await chrome.storage.session.set({ jobs });
+    await writeJobs(jobs);
   });
 }
 
 let creating: Promise<void> | undefined;
+
 async function ensureOffscreen() {
-  const open = await chrome.runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"] });
-  if (open.length) return;
-  creating ??= chrome.offscreen
-    .createDocument({ url: "offscreen.html", reasons: ["BLOBS"], justification: "下載影片並建立 blob 網址" })
-    .finally(() => (creating = undefined));
-  await creating;
+  let open = await chrome.runtime.getContexts({
+    contextTypes: ["OFFSCREEN_DOCUMENT"],
+  });
+
+  if (!open.length) {
+    creating ??= chrome.offscreen
+      .createDocument({
+        url: "offscreen.html",
+        reasons: ["BLOBS"],
+        justification: "下載影片並建立 blob 網址",
+      })
+      .finally(() => {
+        creating = undefined;
+      });
+
+    await creating;
+  }
+
+  // 確認 Offscreen 的訊息接收端已經就緒。
+  for (let attempt = 0; attempt < 10; attempt++) {
+    try {
+      const response = await chrome.runtime.sendMessage({
+        target: "offscreen",
+        ping: true,
+      });
+
+      if (response?.ready) return;
+    } catch {
+      // 接收端尚未就緒，稍後重試。
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+
+  throw new Error("Offscreen Document 啟動逾時，無法接收下載任務");
 }
 
 // viaPage：由 offscreen 抓取（HLS，或直接下載被拒時）
@@ -92,10 +145,30 @@ async function viaPage(id: string, task: Task) {
   await chrome.runtime.sendMessage({ target: "offscreen", id, ...task });
 }
 
+
 async function save(id: string, url: string, filename: string) {
-  const downloadId = await chrome.downloads.download({ url, filename });
-  await update(id, { downloadId, text: "瀏覽器下載中" });
-  if (!(await readJobs())[id]) await chrome.downloads.cancel(downloadId); // 剛好在這之前被取消
+  let downloadId: number;
+
+  try {
+    downloadId = await chrome.downloads.download({
+      url,
+      filename,
+      saveAs: false,
+    });
+  } catch (error) {
+    const detail =
+      error instanceof Error ? error.message : String(error);
+
+    throw new Error(
+      `Chrome 建立下載工作失敗（${filename}）：${detail}`,
+    );
+  }
+
+  await update(id, { downloadId, text: url.startsWith("blob:") ? "存到下載資料夾" : "瀏覽器下載中" });
+
+  if (!(await readJobs())[id]) {
+    await chrome.downloads.cancel(downloadId);
+  }
 }
 
 const fail = (id: string) => (e: Error) => update(id, { active: false, text: `失敗：${e.message}` });
@@ -128,10 +201,11 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       const jobs = await readJobs();
       const job = jobs[message.id];
       delete jobs[message.id];
-      await chrome.storage.session.set({ jobs });
+      await writeJobs(jobs);
       if (job?.downloadId) await chrome.downloads.cancel(job.downloadId);
+      if (job?.blobUrl) await chrome.runtime.sendMessage({ target: "offscreen", revoke: job.blobUrl }).catch(() => {});
       // offscreen 可能不存在（單純的瀏覽器下載），忽略錯誤
-      await chrome.runtime.sendMessage({ target: "offscreen", cancel: message.id }).catch(() => {});
+      await chrome.runtime.sendMessage({ target: "offscreen", cancel: message.id }).catch(() => { });
     });
   }
   if (message.type === "clear") {
@@ -145,7 +219,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     void useHeaders(message.headers, message.urls).then(() => respond(true));
     return true; // 非同步回覆
   }
-  if (message.type === "progress") void update(message.id, { text: `下載片段 ${message.percent}%` });
+  if (message.type === "progress") void update(message.id, { text: message.text });
   if (message.type === "save") {
     void update(message.id, { blobUrl: message.url })
       .then(() => save(message.id, message.url, message.filename))

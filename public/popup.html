@@ -7,9 +7,18 @@
     body { width: 300px; margin: 0; padding: 16px; font: 14px system-ui, sans-serif; }
     button { width: 100%; padding: 10px; font: inherit; cursor: pointer; }
     button:disabled { cursor: default; }
-    p { margin: 10px 0 0; }
+    p { margin: 10px 0 0; white-space: pre-line; }
     img, video { width: 100%; aspect-ratio: 16 / 9; object-fit: contain; background: #000; }
     [hidden] { display: none; }
+    #filename { width: 100%; box-sizing: border-box; margin: 8px 0 4px; padding: 6px 8px; font: inherit; font-weight: 600; }
+    #size { margin: 0 0 8px; font-size: 12px; opacity: .75; }
+    .gone .name { text-decoration: line-through; opacity: .5; }
+    .job .folder { flex: none; display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 50%;
+      background: transparent; color: inherit; opacity: .55; transition: background .15s, opacity .15s; }
+    .job .folder:hover, .job .folder:focus-visible { opacity: 1; background: color-mix(in srgb, currentColor 14%, transparent); }
+    .folder svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linejoin: round; }
+    #diag { margin-top: 12px; font-size: 12px; opacity: .8; }
+    #debug { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow: auto; margin: 6px 0 0; }
     .cancel { width: auto; padding: 0 6px; }
     select { width: 100%; margin: 0 0 8px; font: inherit; }
     ul { padding-left: 16px; overflow-wrap: anywhere; }
@@ -34,12 +43,14 @@
 <body>
   <img id="thumb" alt="影片畫面" hidden>
   <video id="preview" controls muted hidden></video>
-  <h1 id="title"></h1>
+  <input id="filename" aria-label="檔名" spellcheck="false">
+  <p id="size" hidden></p>
   <p id="meta"></p>
   <select id="videos" aria-label="選擇影片" hidden></select>
   <select id="quality" aria-label="選擇畫質" hidden></select>
   <button id="download" disabled>下載</button>
   <p id="status" role="status">偵測中…</p>
+  <details id="diag"><summary>偵測資訊（除錯用）</summary><pre id="debug"></pre></details>
   <section id="history" hidden>
     <header><span>下載紀錄</span><button id="clear">清空紀錄</button></header>
     <ul id="jobs"></ul>

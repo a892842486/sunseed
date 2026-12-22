@@ -2,12 +2,15 @@
 {
   "manifest_version": 3,
   "name": "Video Downloader",
-  "version": "0.9.0",
+  "version": "0.10.0",
+  "minimum_chrome_version": "116",
   "permissions": [
     "downloads",
     "offscreen",
     "declarativeNetRequestWithHostAccess",
     "storage",
+    "unlimitedStorage",
+    "power",
     "webRequest"
   ],
   "host_permissions": [

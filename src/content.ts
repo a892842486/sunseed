@@ -21,7 +21,8 @@
     send(target.currentSrc);
   }
 
-  const captured = new WeakMap<HTMLVideoElement, string>();
+  const captured = new WeakMap<HTMLVideoElement, string>(); // 不必再截圖的影片
+  let lastTry = 0;
 
   // 回報畫面上的影片資訊：解析度、長度、目前畫面
   function describe(video: EventTarget | null): void {
@@ -41,7 +42,8 @@
         captured.set(video, video.currentSrc);
       }
     } catch {
-      // 跨網域影片不允許擷取畫面，退回用封面圖
+      // 跨網域影片不允許擷取畫面，退回用封面圖；再試也一樣，不必重試
+      captured.set(video, video.currentSrc);
     }
     const info = { thumb, height: video.videoHeight, duration: video.duration };
     void chrome.runtime.sendMessage({ type: "info", info });
@@ -49,10 +51,12 @@
   for (const name of ["loadeddata", "durationchange", "playing", "pause", "seeked"]) {
     document.addEventListener(name, (e) => describe(e.target), true);
   }
-  // 還沒截到有內容的畫面時，播放中持續嘗試
+  // 還沒截到有內容的畫面時，播放中每 3 秒再試一次
   document.addEventListener("timeupdate", (e) => {
     const video = e.target as HTMLVideoElement;
-    if (captured.get(video) !== video.currentSrc) describe(video);
+    if (captured.get(video) === video.currentSrc || Date.now() - lastTry < 3000) return;
+    lastTry = Date.now();
+    describe(video);
   }, true);
   document.querySelectorAll("video").forEach(describe);
 

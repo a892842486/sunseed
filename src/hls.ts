@@ -1,12 +1,100 @@
 
+import { discard } from "./opfs.js";
+
 // HLS：一份 .m3u8 文字清單，列出影片切成的許多小片段。
 const attr = (line: string, name: string) =>
   line.match(new RegExp(`[:,]${name}=("[^"]*"|[^,]*)`))?.[1].replace(/"/g, "");
 
-export async function get(url: string, signal?: AbortSignal): Promise<Response> {
-  const res = await fetch(url, { credentials: "include", signal });
-  if (!res.ok) throw new Error(`伺服器回應 ${res.status}`);
-  return res;
+// 每個下載工作（以 AbortSignal 區分）累計收到的位元組數，用來計算下載速度。
+const meters = new WeakMap<AbortSignal, { bytes: number }>();
+export function meter(signal: AbortSignal): { bytes: number } {
+  const m = { bytes: 0 };
+  meters.set(signal, m);
+  return m;
+}
+
+const STALL = 30_000; // 這麼久沒收到任何資料就當作斷線，重抓一次
+
+// read：需要下載內容時傳入，讓「讀取內容途中斷線」也能重試
+export async function get<T = Response>(
+  url: string,
+  signal?: AbortSignal,
+  read: (res: Response) => Promise<T> = async (res) => res as unknown as T,
+): Promise<T> {
+  const maxRetries = 6; // 等待合計約 1 分鐘
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const stall = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const alive = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => stall.abort(new Error(`${STALL / 1000} 秒沒有收到資料`)), STALL);
+    };
+
+    try {
+      alive();
+      const res = await fetch(url, {
+        credentials: "include",
+        signal: signal ? AbortSignal.any([signal, stall.signal]) : stall.signal,
+      });
+
+      if (res.ok) {
+        const m = signal && meters.get(signal);
+        if (!m || !res.body) return await read(res);
+        // 每收到一塊資料就計入速度，並重新計時
+        const body = res.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+          transform(chunk, controller) {
+            alive();
+            m.bytes += chunk.byteLength;
+            controller.enqueue(chunk);
+          },
+        }));
+        return await read(new Response(body, { headers: res.headers }));
+      }
+
+      const retryable =
+        res.status === 408 ||
+        res.status === 429 ||
+        res.status >= 500;
+
+      if (!retryable || attempt === maxRetries) {
+        throw new Error(`伺服器回應 ${res.status}`);
+      }
+    } catch (error) {
+      if (signal?.aborted) throw error;
+
+      // HTTP 錯誤已經在上面處理，不要重試一般 4xx。
+      if (
+        error instanceof Error &&
+        error.message.startsWith("伺服器回應")
+      ) {
+        throw error;
+      }
+
+      if (attempt === maxRetries) {
+        throw new Error(
+          `網路請求失敗（${new URL(url).hostname}），重試 ${maxRetries} 次後仍無法完成：${error instanceof Error ? error.message : "未知網路錯誤"
+          }`,
+        );
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+
+    // 1、2、4、8、16、30 秒的遞增等待；取消下載時立刻結束等待
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", done);
+        resolve();
+      };
+      const timer = setTimeout(done, Math.min(1000 * 2 ** attempt, 30_000));
+      signal?.addEventListener("abort", done);
+    });
+    signal?.throwIfAborted();
+  }
+
+  throw new Error("網路請求失敗");
 }
 
 async function load(url: string) {
@@ -18,11 +106,11 @@ async function load(url: string) {
 
 type List = Awaited<ReturnType<typeof load>>;
 
-type HlsSegment = {
+type Item = {
   url: string;
   keyUrl?: string;
   iv?: Uint8Array;
-  sequence: number;
+  sequence?: number;
 };
 
 const isMaster = (l: List) => l.lines.some((x) => x.startsWith("#EXT-X-STREAM-INF"));
@@ -38,8 +126,9 @@ const children = (l: List) =>
 
 // 分析所有偵測到的清單，每支影片回傳一筆（含長度，用來分辨正片和廣告）
 export async function findHls(urls: string[]) {
-  const loaded = (await Promise.allSettled(urls.map(async (url) => ({ url, list: await load(url) }))))
-    .flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+  const settled = await Promise.allSettled(urls.map(async (url) => ({ url, list: await load(url) })));
+  const loaded = settled.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+  const failed = urls.filter((_, i) => settled[i].status === "rejected"); // 讀取失敗的清單（例如被網站拒絕）
 
   const masters = loaded.filter((x) => isMaster(x.list));
   const skip = new Set(masters.flatMap((x) => children(x.list)));
@@ -55,7 +144,7 @@ export async function findHls(urls: string[]) {
     }),
   );
 
-  return results.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+  return Object.assign(results.flatMap((r) => (r.status === "fulfilled" ? [r.value] : [])), { failed });
 }
 
 // 將 HLS IV 轉成 16 bytes
@@ -135,7 +224,7 @@ async function inspect(list: List, sessionKeys: string[] = []) {
 
   let media = list;
   let quality = "";
-  let choices: { label: string; url: string }[] = [];
+  let choices: { label: string; url: string; bandwidth?: number }[] = [];
 
   if (variants.length) {
     for (const v of variants) {
@@ -144,7 +233,11 @@ async function inspect(list: List, sessionKeys: string[] = []) {
 
       // 同畫質只留流量最高的那個（清單已由高到低排序）
       if (!choices.some((c) => c.label === label)) {
-        choices.push({ label, url: new URL(v.uri, base).href + audioOf(v.info) });
+        choices.push({
+        label,
+        url: new URL(v.uri, base).href + audioOf(v.info),
+        bandwidth: Number(attr(v.info, "AVERAGE-BANDWIDTH") || attr(v.info, "BANDWIDTH")) || undefined,
+      });
       }
     }
 
@@ -153,7 +246,7 @@ async function inspect(list: List, sessionKeys: string[] = []) {
     media = await load(choices[0].url.split("#")[0]);
   }
 
-  const segments: HlsSegment[] = [];
+  const segments: Item[] = [];
   let init: string | undefined;
   let currentKey: { url: string; iv?: Uint8Array } | undefined;
   let sequence = Number(
@@ -235,8 +328,8 @@ async function inspect(list: List, sessionKeys: string[] = []) {
     0,
   );
 
-  const items: HlsSegment[] = [
-    ...(init ? [{ url: init, sequence: 0 }] : []),
+  const items: Item[] = [
+    ...(init ? [{ url: init }] : []),
     ...segments,
   ];
 
@@ -254,14 +347,11 @@ async function inspect(list: List, sessionKeys: string[] = []) {
   };
 }
 
-// 下載並解密 HLS 片段
+const PARALLEL = 6; // 同時連線數（HTTP/1.1 下 Chrome 對同一主機的上限）
+const AHEAD = 12; // 最多領先寫入位置幾段，避免片段堆積在記憶體
 
-async function fetchItems(
-  items: HlsSegment[],
-  onCount: (done: number) => void,
-  signal?: AbortSignal,
-) {
-  const parts: Blob[] = [];
+// 同時下載並解密多個片段，依照原本順序逐段交出；呼叫端來不及處理時會自動停下來等
+async function* fetchParts(items: Item[], signal?: AbortSignal, parallel = PARALLEL): AsyncGenerator<ArrayBuffer> {
   const keys = new Map<string, Promise<CryptoKey>>();
 
   const getKey = (url: string) => {
@@ -269,8 +359,7 @@ async function fetchItems(
       keys.set(
         url,
         (async () => {
-          const response = await get(url, signal);
-          const raw = await response.arrayBuffer();
+          const raw = await get(url, signal, (r) => r.arrayBuffer());
 
           if (raw.byteLength !== 16) {
             throw new Error("HLS AES-128 金鑰長度不正確");
@@ -290,104 +379,209 @@ async function fetchItems(
     return keys.get(url)!;
   };
 
-  for (let i = 0; i < items.length; i += 4) {
-    const batch = await Promise.all(
-      items.slice(i, i + 4).map(async (item) => {
-        const response = await get(item.url, signal);
+  const load = async (item: Item): Promise<ArrayBuffer> => {
+    if (!item.keyUrl) return get(item.url, signal, (r) => r.arrayBuffer());
 
-        if (!item.keyUrl) return response.blob();
+    const key = await getKey(item.keyUrl);
 
-        const key = await getKey(item.keyUrl);
-        const iv = item.iv ?? sequenceIv(item.sequence);
+    // 建立由 ArrayBuffer 支援的 IV，符合 Web Crypto API 型別要求
+    const iv = new Uint8Array(new ArrayBuffer(16));
+    iv.set(item.iv ?? sequenceIv(item.sequence ?? 0));
 
-        // 建立由 ArrayBuffer 支援的 IV，符合 Web Crypto API 型別要求
-        const ivBuffer = new ArrayBuffer(16);
-        new Uint8Array(ivBuffer).set(iv);
+    const encrypted = await get(item.url, signal, (r) => r.arrayBuffer());
 
-        const encrypted = await response.arrayBuffer();
+    try {
+      return await crypto.subtle.decrypt({ name: "AES-CBC", iv }, key, encrypted);
+    } catch {
+      throw new Error("HLS AES-128 解密失敗，請確認金鑰與 IV 是否正確");
+    }
+  };
 
-        try {
-          const decrypted = await crypto.subtle.decrypt(
-            { name: "AES-CBC", iv: ivBuffer },
-            key,
-            encrypted,
-          );
+  // 哪一段先抓完就立刻補下一段，不必等同一批最慢的那段
+  const queue: Promise<ArrayBuffer>[] = [];
+  let next = 0;
+  let active = 0;
+  let taken = 0;
+  const fill = () => {
+    while (active < parallel && next < items.length && next < taken + AHEAD) {
+      active++;
+      const part = load(items[next++]).finally(() => {
+        active--;
+        fill();
+      });
+      part.catch(() => { }); // 錯誤由下面依序 await 時處理
+      queue.push(part);
+    }
+  };
 
-          return new Blob([decrypted]);
-        } catch {
-          throw new Error("HLS AES-128 解密失敗，請確認金鑰與 IV 是否正確");
-        }
-      }),
-    );
-
-    parts.push(...batch);
-    onCount(parts.length);
+  try {
+    for (fill(); taken < items.length; fill()) {
+      const part = await queue.shift()!;
+      taken++;
+      yield part;
+    }
+  } finally {
+    next = items.length; // 失敗或提早結束：不再開始新的片段
   }
-
-  return parts;
 }
 
-// 回傳 [影片] 或 [影像, 聲音]
-export async function downloadHls(
-  url: string,
-  onProgress: (percent: number) => void,
-  prepare?: (segmentUrls: string[]) => Promise<unknown>,
+// 下載一軌存成 OPFS 暫存檔，避免將整部影片累積在記憶體
+async function fetchItems(
+  items: Item[],
+  onCount: (parts?: number) => void,
+  extension: string,
   signal?: AbortSignal,
-) {
-  const [videoUrl, audio] = url.split("#audio=");
-  const tracks = [await inspect(await load(videoUrl))];
+): Promise<File> {
+  const root = await navigator.storage.getDirectory();
+  const filename = `sunseed-${crypto.randomUUID()}.${extension}`;
+  const handle = await root.getFileHandle(filename, { create: true });
+  const writable = await handle.createWritable();
 
-  if (audio) {
-    tracks.push(await inspect(await load(decodeURIComponent(audio))));
+  try {
+    if (items.length === 1 && !items[0].keyUrl) {
+      // 單一完整檔案可能有好幾 GB：邊下載邊寫入，重試時從頭覆蓋
+      let got = 0; // 已完成的比例；伺服器沒提供大小時維持 0
+      await get(items[0].url, signal, async (r) => {
+        await writable.truncate(0);
+        onCount(-got);
+        got = 0;
+        const size = Number(r.headers.get("content-length")) || Infinity;
+        await r.body!.pipeThrough(new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
+          transform(chunk, controller) {
+            got += chunk.byteLength / size;
+            onCount(chunk.byteLength / size);
+            controller.enqueue(chunk);
+          },
+        })).pipeTo(writable, { preventClose: true, preventAbort: true });
+      });
+      onCount(1 - got);
+    } else {
+      for await (const part of fetchParts(items, signal)) {
+        await writable.write(part);
+        onCount();
+      }
+    }
+
+    await writable.close();
+
+    // 不能在這裡刪除：OPFS 的 File 讀取時仍需要磁碟上的檔案，
+    // 刪除後再讀會出現「network error」。改由 offscreen 在用完後清理。
+    return await handle.getFile();
+  } catch (error) {
+    await writable.abort().catch(() => { });
+    await discard(filename);
+    throw error;
   }
+}
+
+// 每完成一段（或一段的一部分）呼叫一次，回報所有軌合計的百分比
+function counter(tracks: Item[][], onProgress: (percent: number) => void): (parts?: number) => void {
+  const total = tracks.flat().length;
+  let done = 0;
+  return (parts = 1) => onProgress(Math.floor(((done += parts) / total) * 100));
+}
+
+// 各軌同時下載成資料流，直接交給合併，不寫暫存檔
+export function streamTracks(
+  tracks: Item[][],
+  onProgress: (percent: number) => void,
+  signal?: AbortSignal,
+): ReadableStream<Uint8Array>[] {
+  const count = counter(tracks, onProgress);
+  return tracks.map((items, i) => {
+    const parts = fetchParts(items, signal, i ? 2 : PARALLEL); // 聲音很小，少開幾條連線就夠
+    return new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        const { done, value } = await parts.next();
+        if (done) return controller.close();
+        controller.enqueue(new Uint8Array(value));
+        count();
+      },
+      cancel: async () => void (await parts.return(undefined)),
+    }, { highWaterMark: 0 });
+  });
+}
+
+// 依序下載各軌（影像、聲音），每軌存成一個暫存檔
+export async function downloadTracks(
+  tracks: Item[][],
+  extension: string,
+  onProgress: (percent: number) => void,
+  signal?: AbortSignal,
+): Promise<File[]> {
+  const count = counter(tracks, onProgress);
+  const files: File[] = [];
+
+  try {
+    for (const items of tracks) files.push(await fetchItems(items, count, extension, signal));
+    return files;
+  } catch (error) {
+    for (const file of files) await discard(file.name); // 聲音失敗時，影像的暫存檔也不留
+    throw error;
+  }
+}
+
+// 只問檔案大小，不下載內容；有些網站不接受 HEAD，改用只要 1 個位元組的 GET
+export async function remoteSize(url: string): Promise<number | undefined> {
+  for (const method of ["HEAD", "GET"]) {
+    const stop = new AbortController();
+    const timer = setTimeout(() => stop.abort(), 5000);
+    try {
+      const res = await fetch(url, {
+        method,
+        credentials: "include",
+        signal: stop.signal,
+        headers: method === "GET" ? { range: "bytes=0-0" } : {},
+      });
+      // 206 的總大小在 content-range 的斜線後面；不支援 range 的網站會回 200 和完整長度
+      const total = res.status === 206 ? res.headers.get("content-range")?.split("/")[1] : res.headers.get("content-length");
+      const size = res.ok ? Number(total) : 0;
+      if (size) return size;
+    } catch {
+      // 改用下一種方式
+    } finally {
+      clearTimeout(timer);
+      stop.abort();
+    }
+  }
+  return undefined;
+}
+
+// 清單標示的流量常是「最高值」，會高估很多。改為平均抽幾段，用實際大小推算整軌
+export async function sampleSize(urls: string[], samples = 30): Promise<number | undefined> {
+  const n = Math.min(samples, urls.length);
+  const picked = Array.from({ length: n }, (_, i) => urls[Math.floor(((i + 0.5) * urls.length) / n)]);
+  const sizes = (await Promise.all(picked.map(remoteSize))).filter((s) => s !== undefined);
+  if (!n || sizes.length < n / 2) return undefined;
+  return (sizes.reduce((a, b) => a + b, 0) / sizes.length) * urls.length;
+}
+
+export type Prepare = (urls: string[]) => Promise<unknown>;
+
+// 各軌相加；聲音的流量很平均，抽少一點即可。影像抽不到就視為無法估算
+export async function sizeOfTracks([video, audio]: string[][], prepare: Prepare): Promise<number | undefined> {
+  await prepare([...video, ...(audio ?? [])]);
+  const [v, a] = await Promise.all([sampleSize(video), audio && sampleSize(audio, 6)]);
+  return v && v + (a ?? 0);
+}
+
+async function hlsTracks(url: string) {
+  const [videoUrl, audio] = url.split("#audio=");
+  return Promise.all([videoUrl, ...(audio ? [decodeURIComponent(audio)] : [])].map(async (u) => inspect(await load(u))));
+}
+
+export const sizeHls = async (url: string, prepare: Prepare) =>
+  sizeOfTracks((await hlsTracks(url)).map((t) => t.all), prepare);
+
+// 回傳要下載的片段：[影片] 或 [影像, 聲音]
+export async function openHls(url: string, prepare: Prepare) {
+  const tracks = await hlsTracks(url);
 
   const error = tracks.find((t) => t.error)?.error;
   if (error) throw new Error(error);
 
-  const all = tracks.flatMap((t) => t.items);
-  const urls = [
-    ...all.map((item) => item.url),
-    ...all.flatMap((item) => item.keyUrl ? [item.keyUrl] : []),
-  ];
+  const urls = tracks.flatMap((t) => t.items).flatMap((item) => [item.url, ...(item.keyUrl ? [item.keyUrl] : [])]);
+  await prepare([...new Set(urls)]);
 
-  await prepare?.([...new Set(urls)]);
-
-  let done = 0;
-  const blobs: Blob[] = [];
-
-  for (const track of tracks) {
-    const type = track.fmp4 ? "video/mp4" : "video/mp2t";
-
-    const parts = await fetchItems(
-      track.items,
-      (n) => onProgress(Math.round(((done + n) / all.length) * 100)),
-      signal,
-    );
-
-    blobs.push(new Blob(parts, { type }));
-    done += track.items.length;
-  }
-
-  return { blobs, ext: tracks[0].fmp4 ? "mp4" : "ts" };
-}
-
-export async function fetchAll(
-  urls: string[],
-  onCount: (done: number) => void,
-  signal?: AbortSignal,
-) {
-  const parts: Blob[] = [];
-
-  for (let i = 0; i < urls.length; i += 4) {
-    // 一次抓 4 段，Promise.all 會保持原本順序
-    parts.push(
-      ...(await Promise.all(
-        urls.slice(i, i + 4).map(async (u) => (await get(u, signal)).blob()),
-      )),
-    );
-
-    onCount(parts.length);
-  }
-
-  return parts;
+  return { tracks: tracks.map((t) => t.items), ext: tracks[0].fmp4 ? "mp4" : "ts" };
 }
