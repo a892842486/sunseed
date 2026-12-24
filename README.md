@@ -1,29 +1,33 @@
 # Sunseed
 
-Sunseed 是一款使用 TypeScript 開發的 Chrome 影片下載擴充功能。
+Chrome 影片下載擴充功能：打開有影片的網頁，選畫質，按下載。
+
+**[下載最新版](https://github.com/a892842486/sunseed/releases/latest)**
+
+![打開擴充功能、選擇畫質並下載影片](docs/demo.webp)
 
 ## 功能
 
-- 支援 MP4、WebM 影片下載
-- 支援 HLS、DASH 串流下載
-- 支援 HLS AES-128 解密
-- 支援影片畫質選擇
-- 支援影音合併與 MP4 輸出
-- 支援多個下載任務同時執行
+- 下載 MP4、WebM 影片
+- 下載 HLS、DASH 串流，自動合併影音並存成 MP4
+- 支援 HLS AES-128 加密串流
+- 選擇畫質，下載前先看預估大小
+- 同時下載多部影片
+
+## 安裝
+
+1. 從[最新版本](https://github.com/a892842486/sunseed/releases/latest)下載 ZIP 並解壓縮。
+2. 在 Chrome 網址列輸入 `chrome://extensions/`。
+3. 打開右上角的「開發人員模式」。
+4. 按「載入未封裝項目」，選擇剛解壓縮的資料夾。
+
+之後在有影片的網頁，按 Chrome 工具列上的 Sunseed 圖示就能使用。
 
 ## 使用聲明
 
-- Sunseed 僅供下載使用者有權存取及保存的影音內容。
-- 請遵守相關著作權法規及網站使用條款。
-- 本工具不提供 DRM 保護內容的破解功能。
+- 只能下載你有權存取及保存的內容，並請遵守著作權法規與網站條款。
+- 不支援破解受 DRM 保護的內容。
 
-## 使用方式
+## 技術
 
-1. 到 [GitHub Releases](https://github.com/a892842486/sunseed/releases/latest) 下載最新版的 Sunseed ZIP 檔案。或直接 [按這裡](https://github.com/a892842486/sunseed/releases/download/v0.10.0/Sunseed-v0.10.0.zip) 開始下載 (來源相同)
-2. 將 ZIP 解壓縮至電腦資料夾。
-3. 開啟 Chrome 擴充功能管理頁面（`chrome://extensions/`）。
-4. 開啟右上角的「開發人員模式」。
-5. 點選「載入未封裝項目」，選擇解壓縮後的資料夾。
-6. 安裝完成後，即可透過 Chrome 工具列使用 Sunseed。
-<img width="480" alt="sunseed-guide" src="https://github.com/user-attachments/assets/6e6d139b-1820-4b62-9a47-590767351cb5" />
-
+TypeScript、Chrome Extension Manifest V3。由作者提出需求與測試，Claude 撰寫程式。
