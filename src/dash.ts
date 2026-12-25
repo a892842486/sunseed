@@ -146,5 +146,5 @@ export const sizeDash = async (url: string, prepare: Prepare) => sizeOfTracks(aw
 export async function openDash(url: string, prepare: Prepare) {
   const tracks = await dashTracks(url);
   await prepare(tracks.flat());
-  return { tracks: tracks.map((list) => list.map((u) => ({ url: u }))), ext: "mp4" };
+  return { tracks: tracks.map((list) => list.map((u) => ({ url: u }))), starts: [0], ext: "mp4" };
 }

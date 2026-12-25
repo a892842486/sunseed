@@ -78,7 +78,12 @@ chrome.runtime.onMessage.addListener((message, _sender, respond) => {
 
     const type = ext === "mpd" ? "DASH" : "HLS";
     stage = `下載 ${type} 片段`;
-    const { tracks, ext: kind } = await (ext === "mpd" ? openDash : openHls)(url, prepare);
+    const { tracks, starts, ext: kind } = await (ext === "mpd" ? openDash : openHls)(url, prepare);
+
+    // 每一節有影片，或影像加聲音
+    const perSection = tracks.length / starts.length;
+    const sections = <T>(media: T[]) =>
+      starts.map((start, i) => ({ start, video: media[i * perSection], audio: perSection > 1 ? media[i * perSection + 1] : undefined }));
 
     // 只有一軌的 MP4 不需要重新封裝
     if (tracks.length === 1 && kind === "mp4") {
@@ -89,8 +94,8 @@ chrome.runtime.onMessage.addListener((message, _sender, respond) => {
     // 邊下載邊封裝成 MP4，不必先存暫存檔再整部重讀（單一完整檔案的索引可能在最後面，不適用）
     if (tracks.every((items) => items.length > 1)) {
       try {
-        const [video, audio] = streamTracks(tracks, progress("下載並轉檔"), signal);
-        return { blob: await merge(step, video, audio), ext: "mp4" };
+        const media = streamTracks(tracks, progress("下載並轉檔"), signal, perSection);
+        return { blob: await merge(step, sections(media)), ext: "mp4" };
       } catch (error) {
         // 聲音長時間中斷時，影像會被擠出快取（evicted），改為先完整下載再封裝；其他錯誤重抓也沒用
         if (!(error as Error).message.includes("evicted")) throw error;
@@ -98,9 +103,9 @@ chrome.runtime.onMessage.addListener((message, _sender, respond) => {
       }
     }
 
-    const [video, audio] = track(await downloadTracks(tracks, kind, progress("下載片段"), signal));
+    const media = track(await downloadTracks(tracks, kind, progress("下載片段"), signal));
     stage = `封裝 ${type} 為 MP4`;
-    return { blob: await merge(step, video, audio), ext: "mp4" };
+    return { blob: await merge(step, sections(media)), ext: "mp4" };
   }
 
   void (async () => {

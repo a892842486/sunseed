@@ -8,13 +8,17 @@ const status = $("status");
 const videos = $<HTMLSelectElement>("videos");
 const quality = $<HTMLSelectElement>("quality");
 
+type FileItem = { url: string; ext: string; at: number; duration?: number; height?: number };
+
 const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
 const data = await chrome.storage.session.get([`file:${tab?.id}`, `hls:${tab?.id}`, `ref:${tab?.id}`, `info:${tab?.id}`]);
-const files = (data[`file:${tab?.id}`] ?? []) as { url: string; ext: string; at: number }[];
+const files = (data[`file:${tab?.id}`] ?? []) as FileItem[];
 const hls = (data[`hls:${tab?.id}`] ?? []) as { url: string; at: number }[];
 const refs = (data[`ref:${tab?.id}`] ?? {}) as Record<string, Headers>;
-// 找出某個網址該帶的 Referer：優先用同網域的紀錄，沒有就用最近一筆
-const hdr = (url: string): Headers | undefined => refs[new URL(url).hostname] ?? Object.values(refs).at(-1);
+// 找出某個網址該帶的 Referer：優先用同網域的紀錄，沒有就用最近一筆，再沒有就用目前的網頁
+const page: Headers | undefined = tab?.url?.startsWith("http") ? { referer: `${new URL(tab.url).origin}/` } : undefined;
+const working: Record<string, Headers> = {}; // 換過標頭才讀得到的網域
+const hdr = (url: string): Headers | undefined => working[new URL(url).hostname] ?? refs[new URL(url).hostname] ?? Object.values(refs).at(-1) ?? page;
 // 逐一設定各網址自己的標頭（最後設定的那組同時是通用規則）
 async function applyHeaders(urls: string[]): Promise<void> {
   for (const u of urls) {
@@ -67,7 +71,13 @@ let list: Candidate[] = [];
 let note = ""; // 附加提醒：有影片清單讀取失敗
 
 // 只讀影片檔的開頭資訊，取得長度與解析度
-function probe(file: { url: string; ext: string; at: number }): Promise<Candidate> {
+function probe(file: FileItem): Promise<Candidate> {
+  if (file.duration) { // 網頁播放時已回報過
+    return Promise.resolve({
+      url: file.url, ext: file.ext, at: file.at, duration: file.duration,
+      isHls: false, error: "", choices: [], quality: file.height ? `${file.height}p` : "",
+    });
+  }
   return new Promise<Candidate>((resolve) => {
     const video = document.createElement("video");
     const done = () => {
@@ -89,13 +99,18 @@ const time = (s: number) => (s > 0 ? new Date(s * 1000).toISOString().slice(11, 
 // 和網頁正在播的影片長度相符（太短的多半是廣告，不拿來比對）
 const playing = (c: Candidate) => !!info && info.duration >= 90 && Math.abs(info.duration - c.duration) < 3;
 
+// 滑鼠移過縮圖時播放的預覽通常只有幾秒
+const SHORT = 30;
+const isShort = (c: Candidate) => c.duration > 0 && c.duration < SHORT;
+// 網頁正在播長片：這時偵測到的短片一定不是正片
+const expectLong = !!info && info.duration >= SHORT;
+
 // 網址裡常帶有畫質，例如 /720p/ 或 _480.mp4
 const fromUrl = (url: string) => new URL(url).pathname.match(/(?<!\d)(2160|1440|1080|720|480|360|240)(?!\d)/)?.[1];
 
 // 去掉側欄的短預覽，再把同長度、同格式的不同畫質併成一支
 function tidy(all: Candidate[]): Candidate[] {
-  const long = all.filter((c) => c.duration === 0 || c.duration >= 30);
-  const kept = long.some((c) => c.duration >= 30) ? long : all;
+  const kept = expectLong || all.some((c) => c.duration >= SHORT) ? all.filter((c) => !isShort(c)) : all;
   const result: Candidate[] = [];
   for (const c of kept) {
     const hint = fromUrl(c.url);
@@ -199,7 +214,10 @@ function show(): void {
     preview.src = `${c.choices[0]?.url ?? c.url}#t=6`; // 從第 6 秒顯示
   }
   void renderSize();
-  status.textContent = (c.error ? `無法下載：${c.error}` : "偵測到影片") + note;
+  // 不能確定短片是不是正片，所以仍可下載，但要提醒
+  status.textContent = (c.error ? `無法下載：${c.error}` : isShort(c)
+    ? `⚠ 只偵測到 ${Math.round(c.duration)} 秒的短片。如果不是你要的，請先播放正片，再重新打開這裡。`
+    : "偵測到影片") + note;
   button.disabled = !!c.error;
 }
 
@@ -286,9 +304,24 @@ button.addEventListener("click", () => {
   await applyHeaders([...files, ...hls].map((x) => x.url)); // 影片檔（常是廣告）先設定，串流清單最後設定
   const manifests = hls.map((h) => h.url);
   const [found, dash, probed] = await Promise.all([findHls(manifests), findDash(manifests), Promise.all(files.map(probe))]);
+
+  // 兩種格式都讀不到時，換成「從目前網頁發出」的標頭再試
+  const origin = page && new URL(page.referer!).origin;
+  for (const headers of page ? [page, { ...page, origin }, { referer: tab!.url!.split(/[?#]/)[0] }] : []) {
+    const retry = found.failed.map((f) => f.url).filter((u) => dash.failed.includes(u));
+    if (!retry.length) break;
+    await useHeaders(headers, retry);
+    const [moreHls, moreDash] = await Promise.all([findHls(retry), findDash(retry)]);
+    const ok = retry.filter((u) => !moreHls.failed.some((f) => f.url === u) || !moreDash.failed.includes(u));
+    for (const u of ok) working[new URL(u).hostname] = headers;
+    found.push(...moreHls);
+    dash.push(...moreDash);
+    found.failed = found.failed.filter((f) => !ok.includes(f.url));
+  }
+  await applyHeaders([...files, ...hls].map((x) => x.url)); // 還原成各網域該用的標頭
   // HLS 和 DASH 兩種解析都失敗的清單，代表網站拒絕讀取，這時畫面上的影片可能不是正片
-  const unreadable = found.failed.filter((u) => dash.failed.includes(u));
-  if (unreadable.length) note = `\n⚠ 另有 ${unreadable.length} 個影片清單無法讀取（網站可能拒絕存取），下方的影片可能不是你要的。`;
+  const unreadable = found.failed.filter((f) => dash.failed.includes(f.url));
+  if (unreadable.length) note = `\n⚠ 另有 ${unreadable.length} 個影片清單無法讀取（網站可能拒絕存取），原因請看下方的偵測資訊。`;
   // 除錯資訊：列出偵測到的所有來源（只顯示網域和檔名，不含網址參數）
   const short = (u: string) => { const x = new URL(u); return `${x.hostname}/…${x.pathname.slice(-30)}`; };
   $("debug").textContent = [
@@ -296,13 +329,17 @@ button.addEventListener("click", () => {
     `偵測到 ${hls.length} 個串流清單、${files.length} 個影片檔；網頁回報的播放長度：${info ? Math.round(info.duration) + " 秒" : "無"}`,
     ...[...found.map((f) => ({ ...f, ext: "HLS" })), ...dash.map((f) => ({ ...f, ext: "DASH" })), ...probed.map((f) => ({ ...f, ext: f.ext.toUpperCase() }))]
       .map((c) => `${c.ext}｜${Math.round(c.duration)} 秒｜${c.quality || "?"}｜${c.error || "可用"}｜${short(c.url)}`),
-    ...unreadable.map((u) => `無法讀取｜${short(u)}`),
+    ...unreadable.map(({ url, reason }) => {
+      const h = refs[new URL(url).hostname];
+      const sent = [h?.referer && "referer", h?.origin && "origin", ...(h?.extra ?? [])].filter(Boolean).join("、");
+      return `無法讀取｜${reason}｜播放器標頭：${h ? sent || "無" : "沒有紀錄"}｜${short(url)}`;
+    }),
   ].join("\n");
   const at = new Map(hls.map((h) => [h.url, h.at]));
   const all: Candidate[] = [...found.map((f) => ({ ...f, ext: "m3u8", isHls: true, at: at.get(f.url)! })), ...dash.map((f) => ({ ...f, ext: "mpd", isHls: true, at: at.get(f.url)! })), ...probed];
-  // 排序：正在播放的 > 較長的；同為正在播放時取最新
+  // 排序：正在播放的 > 較長的 > 長度未知 > 短片；同為正在播放時取最新
   const sorted = all.sort((a, b) =>
-    Number(playing(b)) - Number(playing(a)) || (playing(a) ? b.at - a.at : b.duration - a.duration || b.at - a.at));
+    Number(playing(b)) - Number(playing(a)) || Number(isShort(a)) - Number(isShort(b)) || (playing(a) ? b.at - a.at : b.duration - a.duration || b.at - a.at));
   const render = () => {
     const selected = list[videos.selectedIndex]?.url;
     list = prune(list);
@@ -310,16 +347,18 @@ button.addEventListener("click", () => {
     if (selected) videos.value = selected;
     videos.hidden = list.length < 2;
     if (list.length) show();
-    else status.textContent = "尚未偵測到影片。請重新整理頁面並播放。";
+    else status.textContent = (expectLong
+      ? `網頁正在播 ${time(info!.duration)} 的影片，但還沒讀到它的來源。請重新整理頁面，從頭播放後再試。`
+      : "尚未偵測到影片。請重新整理頁面並播放。") + note;
   };
   list = tidy(sorted);
   render(); // 先顯示已偵測到的，不讓使用者等
 
-  // 再補其他畫質：只併入已偵測到的影片，不新增項目
+  // 再補其他畫質：只併入已偵測到的影片；還沒找到正片時，才從網頁內嵌的網址裡補上
   const known = new Set([...hls, ...files].map((x) => x.url));
   const scanned: string[] = await chrome.tabs.sendMessage(tab!.id!, { type: "scan" }).catch(() => []) ?? [];
   const extra = scanned.filter((u) => !known.has(u));
-  if (extra.length && list.length) {
+  if (extra.length) {
     await applyHeaders(extra);
     const isList = (u: string) => new URL(u).pathname.endsWith(".m3u8");
     const [moreHls, moreFiles] = await Promise.all([
@@ -328,8 +367,11 @@ button.addEventListener("click", () => {
         probe({ url, ext: new URL(url).pathname.split(".").pop()!.toLowerCase(), at: 0 }))),
     ]);
     const heads = new Set(list.map((c) => c.url));
+    const missing = !list.some((c) => c.duration >= SHORT);
+    const fits = (c: Candidate) => missing && c.duration >= SHORT && (!expectLong || Math.abs(info!.duration - c.duration) < 3);
     list = tidy([...list, ...moreHls.map((f) => ({ ...f, ext: "m3u8", isHls: true, at: 0 })), ...moreFiles])
-      .filter((c) => heads.has(c.url));
+      .filter((c) => heads.has(c.url) || fits(c))
+      .sort((a, b) => Number(fits(b)) - Number(fits(a)));
     render();
   }
 }

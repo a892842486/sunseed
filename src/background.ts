@@ -8,16 +8,20 @@ const enqueue = (task: () => Promise<unknown>) => (queue = queue.then(task).catc
 function remember<T extends { url: string }>(key: string, item: T): void {
   enqueue(async () => {
     const old = ((await chrome.storage.session.get(key))[key] ?? []) as T[];
-    // 重新請求過的移到最後面，代表最新
-    const rest = old.filter((o) => o.url !== item.url);
-    await chrome.storage.session.set({ [key]: [...rest, { ...item, at: Date.now() }].slice(-30) });
+    // 重新請求過的移到最後面，代表最新；先前得知的長度要留著
+    const known = old.find((o) => o.url === item.url);
+    const items: (T & { duration?: number })[] = [...old.filter((o) => o.url !== item.url), { ...known, ...item, at: Date.now() }];
+    // 太多時先丟掉短片（滑鼠移過縮圖的預覽），不讓它們把正片擠掉
+    while (items.length > 30) items.splice(Math.max(0, items.findIndex((o) => o.duration! < 30)), 1);
+    await chrome.storage.session.set({ [key]: items });
     // 在工具列圖示上標示「這個分頁偵測到影片」
     const tabId = Number(key.split(":")[1]);
     await chrome.action.setBadgeBackgroundColor({ tabId, color: "#3478f6" });
     await chrome.action.setBadgeText({ tabId, text: "●" });
   });
 }
-const saveFile = (tabId: number, url: string, ext: string) => remember(`file:${tabId}`, { url, ext });
+const saveFile = (tabId: number, url: string, ext: string, known: { duration?: number; height?: number } = {}) =>
+  remember(`file:${tabId}`, { url, ext, ...known });
 const saveHls = (tabId: number, url: string) => remember(`hls:${tabId}`, { url });
 function clear(tabId: number): void {
   enqueue(async () => {
@@ -27,20 +31,32 @@ function clear(tabId: number): void {
 }
 const extOf = (url: string) => new URL(url).pathname.match(/\.(mp4|m4v|webm|m3u8|mpd)$/i)?.[1].toLowerCase();
 
+// 依「請求的網域」分開記錄：廣告網域的 Referer 不能套用到影片網域
+function saveHeaders(tabId: number, url: string, headers: Headers): void {
+  const key = `ref:${tabId}`;
+  enqueue(async () => {
+    const map = ((await chrome.storage.session.get(key))[key] ?? {}) as Record<string, Headers>;
+    await chrome.storage.session.set({ [key]: { ...map, [new URL(url).hostname]: headers } });
+  });
+}
+// 網址看不出是影片的請求，先暫存標頭，等收到回應確認是影片清單再記下來
+const pending = new Map<string, Headers>();
+const COMMON = /^(accept.*|cache-control|connection|content-.*|cookie|dnt|host|if-.*|origin|pragma|priority|range|referer|sec-.*|upgrade-insecure-requests|user-agent)$/;
+
 // 記下播放器實際送出的 Referer / Origin，下載時照樣帶上（解決多數防盜連 403）
 chrome.webRequest.onSendHeaders.addListener(
   (details) => {
     const find = (n: string) => details.requestHeaders?.find((h) => h.name.toLowerCase() === n)?.value;
     const headers: Headers = { referer: find("referer"), origin: find("origin") };
+    const extra = (details.requestHeaders ?? []).map((h) => h.name.toLowerCase()).filter((n) => !COMMON.test(n));
+    if (extra.length) headers.extra = extra;
     const ext = extOf(details.url);
-    if (details.tabId >= 0 && (ext || details.type === "media")) {
-      // 依「請求的網域」分開記錄：廣告網域的 Referer 不能套用到影片網域
-      const host = new URL(details.url).hostname;
-      const key = `ref:${details.tabId}`;
-      enqueue(async () => {
-        const map = ((await chrome.storage.session.get(key))[key] ?? {}) as Record<string, Headers>;
-        await chrome.storage.session.set({ [key]: { ...map, [host]: headers } });
-      });
+    if (details.tabId >= 0) {
+      if (ext || details.type === "media") saveHeaders(details.tabId, details.url, headers);
+      else {
+        pending.set(details.requestId, headers);
+        if (pending.size > 300) pending.delete(pending.keys().next().value!);
+      }
     }
     return undefined;
   },
@@ -50,13 +66,21 @@ chrome.webRequest.onSendHeaders.addListener(
 
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
-    if (details.tabId >= 0 && (details.statusCode === 200 || details.statusCode === 206)) {
+    const headers = pending.get(details.requestId);
+    pending.delete(details.requestId);
+    if (details.tabId >= 0 && [200, 206, 304].includes(details.statusCode)) { // 304：看過的影片，瀏覽器沿用快取
       const type = details.responseHeaders
         ?.find((h) => h.name.toLowerCase() === "content-type")?.value?.toLowerCase() ?? "";
-      if (type.includes("mpegurl") || type.includes("dash+xml") || /^(m3u8|mpd)$/.test(extOf(details.url) ?? "")) {
+      const ext = extOf(details.url);
+      const vague = !type || /octet-stream|text\/plain/.test(type); // 有些網站沒有標明檔案類型
+      if (
+        type.includes("mpegurl") || type.includes("dash+xml") || /^(m3u8|mpd)$/.test(ext ?? "") ||
+        (vague && /\.m3u8\b/i.test(details.url))
+      ) {
+        if (headers) saveHeaders(details.tabId, details.url, headers);
         saveHls(details.tabId, details.url);
-      } else if (details.type === "media" && /^video\/(mp4|webm)/.test(type)) {
-        saveFile(details.tabId, details.url, type.startsWith("video/webm") ? "webm" : "mp4");
+      } else if (details.type === "media" && (/^video\/(mp4|webm)/.test(type) || vague)) {
+        saveFile(details.tabId, details.url, type.startsWith("video/webm") || ext === "webm" ? "webm" : "mp4");
       }
     }
     return undefined;
@@ -177,13 +201,16 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (message.type === "video" && sender.tab?.id !== undefined) {
     const ext = extOf(message.url);
     if (ext === "m3u8" || ext === "mpd") saveHls(sender.tab.id, message.url);
-    else if (ext) saveFile(sender.tab.id, message.url, ext);
+    else if (ext) saveFile(sender.tab.id, message.url, ext, message.known);
   }
   if (message.type === "info" && sender.tab?.id !== undefined) {
     const key = `info:${sender.tab.id}`;
+    const page = sender.tab.url;
     enqueue(async () => {
       const old = (await chrome.storage.session.get(key))[key] as typeof message.info | undefined;
-      const info = { ...message.info };
+      const info = { ...message.info, page };
+      // 同一頁已有正片時，不讓短片（預覽、廣告）蓋掉它
+      if (old?.page === page && old.duration >= 30 && info.duration < 30) return;
       // 同一支影片已有截圖時，不讓空白蓋掉它
       if (!info.thumb && old && Math.abs(old.duration - info.duration) < 3) info.thumb = old.thumb;
       await chrome.storage.session.set({ [key]: info });

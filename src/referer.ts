@@ -1,4 +1,5 @@
-export type Headers = { referer?: string; origin?: string };
+// extra：播放器另外帶的特殊標頭名稱（只記名稱、不記內容），供除錯用
+export type Headers = { referer?: string; origin?: string; extra?: string[] };
 
 // 只改「本擴充功能自己」發出的請求。
 // 規則 1 是通用的（最後一次設定）；另外每個主機各有一條，讓同時進行的下載不互相覆蓋。

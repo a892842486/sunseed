@@ -9,16 +9,18 @@
     if (urls.length) respond(urls.slice(0, 20)); // 沒找到就不回覆，讓其他 frame 回覆
   });
 
-  function send(src: string): void {
+  function send(src: string, known?: { duration: number; height: number }): void {
     if (!src.startsWith("http") || !/\.(mp4|m4v|webm|m3u8|mpd)$/i.test(new URL(src).pathname)) return;
-    void chrome.runtime.sendMessage({ type: "video", url: src });
+    void chrome.runtime.sendMessage({ type: "video", url: src, known });
   }
 
   function report(target: EventTarget | null): void {
     if (!(target instanceof HTMLVideoElement)) return;
     // <source> 常常列出同一部影片的各種畫質；正在播的最後回報
     target.querySelectorAll("source").forEach((source) => send(source.src));
-    send(target.currentSrc);
+    // 順便附上長度，popup 就不必再讀一次
+    send(target.currentSrc, target.duration > 0 && target.duration < Infinity
+      ? { duration: target.duration, height: target.videoHeight } : undefined);
   }
 
   const captured = new WeakMap<HTMLVideoElement, string>(); // 不必再截圖的影片
